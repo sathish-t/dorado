@@ -5,7 +5,16 @@ root="$PWD"
 
 # Linux builds need the CUDA toolkit even when inference uses --device cpu.
 # Do not install a GPU driver or download sequencing data or models here.
-packages=(build-essential gcc-11 g++-11 autoconf automake ca-certificates curl libssl-dev
+# Debian 12 ships GCC 11, which avoids GCC 12 false-positive string diagnostics under
+# -O3 -Werror (GCC PR105329). Debian 13 dropped GCC 11, so use its GCC 14 there.
+# GCC 14 still emits them, so keep those warnings from failing the build there.
+gcc_version=11
+cxx_flags=
+if ! apt-cache show gcc-11 >/dev/null 2>&1; then
+  gcc_version=14
+  cxx_flags='-Wno-error=array-bounds -Wno-error=restrict -Wno-error=stringop-overflow'
+fi
+packages=(build-essential "gcc-$gcc_version" "g++-$gcc_version" autoconf automake ca-certificates curl libssl-dev
           zlib1g-dev ninja-build libxml2-dev pkg-config)
 missing=()
 for package in "${packages[@]}"; do
@@ -37,13 +46,16 @@ if [[ ! -x "$cuda/bin/nvcc" ]]; then
   rm -f "$installer"
   trap - EXIT
 fi
+# glibc 2.41 (Debian 13) declares sinpi and cospi noexcept, which CUDA 12.8's
+# declarations contradict. Older glibc does not declare them, so this is safe there.
+sed -i -E 's/((sinpi|cospi)f?\((double|float) x\));/\1 noexcept (true);/' \
+  "$cuda/targets/x86_64-linux/include/crt/math_functions.h"
 
 echo 'Preparing pinned submodules and CMake dependencies.'
 git submodule update --init --recursive --jobs 4
-# GCC 12 emits false-positive string diagnostics under -O3 -Werror (GCC PR105329).
 "$tools/bin/cmake" -S . -B build -G Ninja \
-  -DCMAKE_C_COMPILER=gcc-11 -DCMAKE_CXX_COMPILER=g++-11 \
-  -DCMAKE_CUDA_HOST_COMPILER=g++-11 \
+  -DCMAKE_C_COMPILER="gcc-$gcc_version" -DCMAKE_CXX_COMPILER="g++-$gcc_version" \
+  -DCMAKE_CUDA_HOST_COMPILER="g++-$gcc_version" -DCMAKE_CXX_FLAGS="$cxx_flags" \
   -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT="$cuda" \
   -DDORADO_DISABLE_PACKAGING=ON -DGIT_SUBMODULE=OFF
 echo "Ready to build: $tools/bin/cmake --build build --target dorado --parallel 2"
