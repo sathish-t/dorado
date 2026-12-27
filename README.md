@@ -107,8 +107,10 @@ dorado basecaller hac pod5s/ --emit-current > calls.bam
 Neither file may already exist, and Dorado checks this before it loads models. Dorado appends
 samples as reads finish, then sorts the index in memory and writes it after basecalling. If two
 retained reads have the same UUID, for example because the input includes two copies of a POD5
-file, the export fails at this stage. **Wait for a successful exit before reading either file.**
-Dorado attempts to remove both files it created if the export fails.
+file, the export fails at this stage. If a read cannot be exported, Dorado logs an error
+straight away and the export fails when basecalling finishes, so you can stop the run early.
+**Wait for a successful exit before reading either file.** Dorado attempts to remove both files
+it created if the export fails.
 
 `--emit-current` does not support `--resume-from`, `--run-for` or `--run-batchsize-benchmarks break`.
 

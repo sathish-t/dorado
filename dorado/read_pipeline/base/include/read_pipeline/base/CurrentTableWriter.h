@@ -23,6 +23,7 @@ public:
 
     // Append one retained read after splitting and trimming. The read must still
     // hold the original POD5 samples. Multiple pipeline workers may call this concurrently.
+    // The first error is logged straight away and then thrown by finish().
     void write_read(const SimplexRead& read);
 
     // Call once after all workers have stopped. Writes the sorted index, closes both
@@ -42,6 +43,9 @@ private:
         float calibration_scale;
         char scaling_method[8];
     };
+
+    // Keep the first error and log it, so the user can stop a run that will fail.
+    void record_error(std::string message);
 
     std::mutex m_mutex;
     const std::string m_samples_path;

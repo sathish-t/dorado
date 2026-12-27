@@ -3,7 +3,7 @@
 #include "read_pipeline/base/messages/SimplexRead.h"
 #include "utils/sequence_utils.h"
 
-#include <spdlog/fmt/fmt.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <bit>
@@ -60,20 +60,15 @@ void CurrentTableWriter::write_read(const SimplexRead& read) {
     const uint64_t sample_count = common.get_raw_data_samples();
     const uint64_t parent_sample_count = common.original_adc_samples.numel();
 
-    // Keep each signal block and its index entry together. Report the first failure
-    // from finish() on the caller's thread rather than throwing from a worker.
-    std::lock_guard lock(m_mutex);
-    if (!m_write_error.empty()) {
-        return;
-    }
+    // Errors are reported from finish() on the caller's thread rather than thrown from a worker.
     if (sample_count > std::numeric_limits<uint32_t>::max()) {
-        m_write_error = "Sample count exceeds the 32-bit index limit for read " + common.read_id;
+        record_error("Sample count exceeds the 32-bit index limit for read " + common.read_id);
         return;
     }
     if (first_sample > parent_sample_count || sample_count > parent_sample_count - first_sample ||
         moves.size() != sample_count / stride ||
         std::count(moves.begin(), moves.end(), 1) != static_cast<ptrdiff_t>(seq.size())) {
-        m_write_error = "Invalid signal or move table for read " + common.read_id;
+        record_error("Invalid signal or move table for read " + common.read_id);
         return;
     }
 
@@ -85,7 +80,7 @@ void CurrentTableWriter::write_read(const SimplexRead& read) {
     if (uuid_hex.size() != 32 ||
         std::from_chars(digits, digits + 16, entry.read_id_high, 16).ptr != digits + 16 ||
         std::from_chars(digits + 16, digits + 32, entry.read_id_low, 16).ptr != digits + 32) {
-        m_write_error = "Invalid read UUID for current export: " + common.read_id;
+        record_error("Invalid read UUID for current export: " + common.read_id);
         return;
     }
 
@@ -93,7 +88,7 @@ void CurrentTableWriter::write_read(const SimplexRead& read) {
     size_t bases_started = 0;
     for (size_t step = 0; step < moves.size(); ++step) {
         if (moves[step] > 1) {
-            m_write_error = "Multiple bases in one model step for read " + common.read_id;
+            record_error("Multiple bases in one model step for read " + common.read_id);
             return;
         }
         // Leading samples use the first base. RNA moves follow the signal, so walk
@@ -120,22 +115,38 @@ void CurrentTableWriter::write_read(const SimplexRead& read) {
         }
     }
 
-    const auto* adc = common.original_adc_samples.data_ptr<int16_t>() + first_sample;
-    if (std::fwrite(adc, sizeof(*adc), sample_count, m_samples_file) != sample_count ||
-        std::fwrite(packed_codes.data(), 1, packed_codes.size(), m_samples_file) !=
-                packed_codes.size()) {
-        m_write_error = "Cannot write current samples for read " + common.read_id;
-        return;
-    }
-    entry.byte_offset = m_next_byte_offset;
     entry.sample_count = static_cast<uint32_t>(sample_count);
     entry.shift = common.shift;
     entry.scale = common.scale;
     entry.calibration_offset = read.offset;
     entry.calibration_scale = read.scaling;
     common.scaling_method.copy(entry.scaling_method, sizeof(entry.scaling_method));
-    m_index.push_back(entry);
-    m_next_byte_offset += sample_count * sizeof(*adc) + packed_codes.size();
+
+    const auto* adc = common.original_adc_samples.data_ptr<int16_t>() + first_sample;
+    {
+        // Keep each signal block and its index entry together.
+        std::lock_guard lock(m_mutex);
+        if (!m_write_error.empty()) {
+            return;
+        }
+        if (std::fwrite(adc, sizeof(*adc), sample_count, m_samples_file) == sample_count &&
+            std::fwrite(packed_codes.data(), 1, packed_codes.size(), m_samples_file) ==
+                    packed_codes.size()) {
+            entry.byte_offset = m_next_byte_offset;
+            m_index.push_back(entry);
+            m_next_byte_offset += sample_count * sizeof(*adc) + packed_codes.size();
+            return;
+        }
+    }
+    record_error("Cannot write current samples for read " + common.read_id);
+}
+
+void CurrentTableWriter::record_error(std::string message) {
+    std::lock_guard lock(m_mutex);
+    if (m_write_error.empty()) {
+        spdlog::error("{}. The current export will fail when basecalling finishes.", message);
+        m_write_error = std::move(message);
+    }
 }
 
 void CurrentTableWriter::finish() {
