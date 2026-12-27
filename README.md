@@ -93,6 +93,83 @@ To basecall a single file, simply replace the directory `pod5s/` with a path to 
 Click here for more details on [simplex basecalling](https://software-docs.nanoporetech.com/dorado/latest/basecaller/simplex/) including how to use the
 `--resume-from` feature.
 
+### Export current samples and base starts
+
+Use `--emit-current PREFIX` to match each retained POD5 sample to a called base. This example
+writes `run.samples.bin` and `run.reads.bin` in addition to `calls.bam`. You do not need `--emit-moves`.
+
+```bash
+dorado basecaller hac pod5s/ --emit-current run > calls.bam
+```
+
+Choose a prefix for which neither file exists. Dorado appends samples as reads finish, then
+sorts the index in memory and writes it after basecalling. If two retained reads have the same
+UUID, for example because the input includes two copies of a POD5 file, the export fails at
+this stage. **Wait for a successful exit before reading either file.** Dorado attempts to
+remove both files it created if the export fails.
+
+`--emit-current` does not support `--resume-from`, `--run-for`, `--dump_stats_file`, `--emit-summary` or
+`--run-batchsize-benchmarks break`.
+
+#### Find a read in `run.reads.bin`
+
+Both files are headerless and use little-endian numbers. The index contains one 52-byte record
+per retained read, including a separate record for each split read. Byte positions below are
+relative to the start of a record.
+
+| Byte | Field | Type | Meaning |
+|---:|---|---|---|
+| 0 | `read_id` | `u128` | Output read UUID as an unsigned integer |
+| 16 | `byte_offset` | `u64` | Start of this read in `run.samples.bin`, in bytes from the start of the file |
+| 24 | `sample_count` | `u32` | Number of retained samples, excluding trimming and model padding |
+| 28 | `sm` | `f32` | Dorado shift in picoamps |
+| 32 | `sd` | `f32` | Dorado scale in picoamps |
+| 36 | `calibration_offset` | `f32` | POD5 offset in raw counts |
+| 40 | `calibration_scale` | `f32` | POD5 scale in picoamps per count |
+| 44 | `sv` | 8 bytes | Scaling method (`pa`, `quantile` or `med_mad`), ASCII padded with zero bytes |
+
+To look up a UUID, remove its hyphens and interpret the hexadecimal digits as an integer.
+Binary search the records at offsets `52 * i` in ascending **numeric** order. Comparing the
+16 stored bytes as strings gives the wrong order. In Python, compare `uuid.UUID(text).int`
+with `int.from_bytes(record[:16], "little")`.
+
+#### Decode a read from `run.samples.bin`
+
+Seek to `byte_offset` and read the following two arrays, where `N` is `sample_count`:
+
+1. `N` signed 16-bit raw counts from the instrument's analog-to-digital converter (ADC).
+   Convert each count to picoamps with `(count + calibration_offset) * calibration_scale`.
+2. `N` three-bit codes packed into `(3 * N + 7) // 8` bytes. Code `i` starts at bit `3 * i`,
+   counting from the least significant bit of the first byte. Unused high bits are zero.
+
+The arrays follow acquisition order. Use `sample_count` to stop at the read boundary.
+The next index entry may point to an earlier block in the samples file.
+
+Bits 0 and 1 encode A = 0, C = 1, G = 2 and T/U = 3. Bit 2 marks the start of a base,
+including the first base and repeats. For example, `7 3 3 7 3` represents two consecutive Ts.
+Starts follow the model's move table, so a model with a stride of six can mark a start only
+every six samples. Samples before the first move carry the first base without a start bit.
+Any incomplete final stride carries the last base.
+
+For example, given the packed bytes for one read, this Python code recovers its base starts
+as zero-based sample positions and bases. For RNA, reverse the resulting base sequence to
+recover the original basecall. Keep the sample positions in acquisition order.
+
+Dorado exports samples before alignment. With `--reference`, a reverse-strand SAM or BAM
+record can contain the reverse complement of the original basecall. Supplementary records
+can also omit hard-clipped bases. The current table still contains the full retained read.
+
+```python
+def base_starts(packed, sample_count):
+    for i in range(sample_count):
+        byte, bit = divmod(3 * i, 8)
+        # A code can span two bytes. The final slice may contain just one.
+        window = int.from_bytes(packed[byte:byte + 2], "little")
+        code = (window >> bit) & 7
+        if code & 4:
+            yield i, "ACGT"[code & 3]
+```
+
 ### DNA adapter and primer trimming
 
 Dorado can detect and remove any adapter and/or primer sequences from the beginning and end of DNA reads. Note that if you intend to demultiplex the reads at some later time, trimming primers will likely result in some portions of the flanking regions of the barcodes being removed, which could prevent demultiplexing from working properly. For details see the dorado documentation on [read trimming](https://software-docs.nanoporetech.com/dorado/latest/basecaller/read_trimming/).

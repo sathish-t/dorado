@@ -24,6 +24,7 @@
 #include "model_resolver/Models.h"
 #include "models/models.h"
 #include "poly_tail/poly_tail_calculator_selector.h"
+#include "read_pipeline/base/CurrentTableWriter.h"
 #include "read_pipeline/base/DefaultClientInfo.h"
 #include "read_pipeline/base/SimpleExecutor.h"
 #include "read_pipeline/base/messages/ReadCommon.h"
@@ -107,6 +108,7 @@ struct BasecallerOptions {
 
     std::string alignment_reference;
     std::string bed_file;
+    std::string current_table_prefix;
     std::string device;
     std::string dump_stats_file;
     std::string dump_stats_filter;
@@ -173,6 +175,12 @@ void set_dorado_basecaller_args(argparse::ArgumentParser& parser, int& verbosity
                 .default_value(0)
                 .scan<'i', int>();
         cli::add_basecaller_output_arguments(parser);
+        parser.add_argument("--emit-current")
+                .metavar("PREFIX")
+                .help("Write raw POD5 samples and 3-bit base codes to PREFIX.samples.bin. "
+                      "Write the read index and calibration to PREFIX.reads.bin when basecalling "
+                      "finishes. Both files must be new.")
+                .default_value(std::string{});
     }
     {
         parser.add_group("Alignment arguments");
@@ -984,6 +992,12 @@ void run(const BasecallerOptions& options,
         throw std::runtime_error("Failed to create pipeline");
     }
 
+    std::shared_ptr<CurrentTableWriter> current_table_writer;
+    if (!options.current_table_prefix.empty()) {
+        current_table_writer = std::make_shared<CurrentTableWriter>(options.current_table_prefix);
+        client_info->contexts().register_context<CurrentTableWriter>(current_table_writer);
+    }
+
     TrimFlags trim_flags;
     if (barcoding_info && barcoding_info->trim) {
         trim_flags.set_barcode();
@@ -1036,6 +1050,11 @@ void run(const BasecallerOptions& options,
                 [client_info](ReadCommon& read) { read.client_info = client_info; });
         loader.add_read_initialiser(
                 [&trim_flags](ReadCommon& read) { read.trim_flags = trim_flags; });
+        if (current_table_writer) {
+            // The scaler normalizes raw_data in place. Preserve the ADC counts before it runs.
+            loader.add_read_initialiser(
+                    [](ReadCommon& read) { read.original_adc_samples = read.raw_data.clone(); });
+        }
 
         // This is blocking on all reads
         loader.load_reads(options.pod5_folder_info.files(), ReadOrder::UNRESTRICTED);
@@ -1061,6 +1080,9 @@ void run(const BasecallerOptions& options,
                               ? std::nullopt
                               : std::optional<std::regex>(options.dump_stats_filter);
         stats_sampler->dump_stats(stats_file, filter);
+    }
+    if (current_table_writer) {
+        current_table_writer->finish();
     }
 }
 
@@ -1092,6 +1114,26 @@ int basecaller(int argc, char* argv[]) {
 
     if (parser.get<bool>("--verbose")) {
         utils::SetVerboseLogging(static_cast<dorado::utils::VerboseLogLevel>(verbosity));
+    }
+
+    if (parser.is_used("--emit-current")) {
+        if (parser.get<std::string>("--emit-current").empty()) {
+            spdlog::error("--emit-current requires a non-empty output prefix.");
+            return EXIT_FAILURE;
+        }
+        // Resume and timed shutdown can leave gaps in the export. Reject other file
+        // writers that could overwrite the export or truncate a summary before a collision.
+        for (const auto* flag :
+             {"--resume-from", "--run-for", "--dump_stats_file", "--emit-summary"}) {
+            if (parser.is_used(flag)) {
+                spdlog::error("{} is not supported with --emit-current.", flag);
+                return EXIT_FAILURE;
+            }
+        }
+        if (parser.present<std::string>("--run-batchsize-benchmarks") == "break") {
+            spdlog::error("--run-batchsize-benchmarks break is not supported with --emit-current.");
+            return EXIT_FAILURE;
+        }
     }
 
     const std::filesystem::path data_path = parser.get<std::string>("data");
@@ -1176,6 +1218,7 @@ int basecaller(int argc, char* argv[]) {
                 .pod5_folder_info = pod5_folder_info,
                 .alignment_reference = alignment_reference,
                 .bed_file = parser.get<std::string>("--bed-file"),
+                .current_table_prefix = parser.get<std::string>("--emit-current"),
                 .device = device,
                 .dump_stats_file = parser.get<std::string>("--dump_stats_file"),
                 .dump_stats_filter = parser.get<std::string>("--dump_stats_filter"),

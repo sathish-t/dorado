@@ -1,7 +1,10 @@
 #include "read_pipeline/nodes/ReadToBamTypeNode.h"
 
+#include "read_pipeline/base/ClientInfo.h"
+#include "read_pipeline/base/CurrentTableWriter.h"
 #include "read_pipeline/base/messages/SimplexRead.h"
 #include "utils/barcode_kits.h"
+#include "utils/context_container.h"
 
 #include <spdlog/spdlog.h>
 
@@ -24,7 +27,13 @@ void ReadToBamTypeNode::input_thread_fn() {
 
         bool is_duplex_parent = false;
         if (!read_common_data.is_duplex) {
-            is_duplex_parent = message.get<SimplexReadPtr>()->is_duplex_parent;
+            const auto& read = *message.get<SimplexReadPtr>();
+            is_duplex_parent = read.is_duplex_parent;
+            // Export once per retained read, before alignment can produce multiple records.
+            if (read_common_data.original_adc_samples.defined()) {
+                auto& contexts = read_common_data.client_info->contexts();
+                contexts.get<CurrentTableWriter>().write_read(read);
+            }
         }
 
         const bool is_status_pass =
