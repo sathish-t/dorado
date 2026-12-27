@@ -129,7 +129,10 @@ relative to the start of a record.
 | 32 | `sd` | `f32` | Dorado scale in picoamps |
 | 36 | `calibration_offset` | `f32` | POD5 offset in raw counts |
 | 40 | `calibration_scale` | `f32` | POD5 scale in picoamps per count |
-| 44 | `sv` | 8 bytes | Scaling method (`pa`, `quantile` or `med_mad`), ASCII padded with zero bytes |
+| 44 | `sv` | 8 bytes | Scaling method (`pa`, `quantile` or `med_mad`) in ASCII. Shorter names are padded with zero bytes |
+
+`quantile` fills all 8 bytes of `sv`, so the field has no terminating zero byte. Read exactly
+8 bytes and strip trailing zeros instead of treating it as a C string.
 
 To look up a UUID, remove its hyphens and interpret the hexadecimal digits as an integer.
 Binary search the records at offsets `52 * i` in ascending **numeric** order. Comparing the
@@ -140,7 +143,7 @@ with `int.from_bytes(record[:16], "little")`.
 
 Seek to `byte_offset` and read the following two arrays, where `N` is `sample_count`:
 
-1. `N` signed 16-bit raw counts from the instrument's analog-to-digital converter (ADC).
+1. `N` signed 16-bit raw counts from the instrument's analogue-to-digital converter (ADC).
    Convert each count to picoamps with `(count + calibration_offset) * calibration_scale`.
 2. `N` three-bit codes packed into `(3 * N + 7) // 8` bytes. Code `i` starts at bit `3 * i`,
    counting from the least significant bit of the first byte. Unused high bits are zero.

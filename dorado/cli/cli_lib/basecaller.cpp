@@ -1050,7 +1050,7 @@ void run(const BasecallerOptions& options,
         loader.add_read_initialiser(
                 [&trim_flags](ReadCommon& read) { read.trim_flags = trim_flags; });
         if (current_table_writer) {
-            // The scaler normalizes raw_data in place. Preserve the ADC counts before it runs.
+            // The scaler normalises raw_data in place. Preserve the ADC counts before it runs.
             loader.add_read_initialiser(
                     [](ReadCommon& read) { read.original_adc_samples = read.raw_data.clone(); });
         }

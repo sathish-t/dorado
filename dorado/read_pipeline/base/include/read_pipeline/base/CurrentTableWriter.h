@@ -12,7 +12,7 @@ namespace dorado {
 class SimplexRead;
 
 // Writes the two binary files produced by basecaller --emit-current. Signal blocks
-// stay in write order. Only the in-memory read index is sorted, by numeric UUID.
+// appear in the order reads finish. Only the in-memory read index is sorted, by numeric UUID.
 class CurrentTableWriter {
 public:
     // Create current_samples.bin and current_reads.bin in output_directory, creating the
@@ -21,8 +21,8 @@ public:
     explicit CurrentTableWriter(const std::filesystem::path& output_directory);
     ~CurrentTableWriter();
 
-    // Append one retained read after splitting and trimming. The read must still
-    // hold the original POD5 samples. Multiple pipeline workers may call this concurrently.
+    // Append one retained read after splitting and trimming. The read must have
+    // original_adc_samples set. Multiple pipeline workers may call this concurrently.
     // The first error is logged straight away and then thrown by finish().
     void write_read(const SimplexRead& read);
 

@@ -1,6 +1,7 @@
 #!/bin/bash
 
 # Test expected log output from the dorado binary execution.
+# Needs network access: it installs pod5 from PyPI to check --emit-current output.
 
 set -ex
 set -o pipefail
