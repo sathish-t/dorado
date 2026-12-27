@@ -70,13 +70,10 @@ void CurrentTableWriter::write_read(const SimplexRead& read) {
         m_write_error = "Sample count exceeds the 32-bit index limit for read " + common.read_id;
         return;
     }
-    if (stride <= 0 || first_sample > parent_sample_count ||
-        sample_count > parent_sample_count - first_sample || seq.empty() ||
+    if (first_sample > parent_sample_count || sample_count > parent_sample_count - first_sample ||
         moves.size() != sample_count / stride ||
-        common.scaling_method.size() > sizeof(IndexEntry::scaling_method) ||
-        std::count(moves.begin(), moves.end(), 1) != static_cast<ptrdiff_t>(seq.size()) ||
-        seq.find_first_not_of("ACGTU") != std::string::npos) {
-        m_write_error = "Invalid signal, scaling method or move table for read " + common.read_id;
+        std::count(moves.begin(), moves.end(), 1) != static_cast<ptrdiff_t>(seq.size())) {
+        m_write_error = "Invalid signal or move table for read " + common.read_id;
         return;
     }
 
@@ -104,7 +101,7 @@ void CurrentTableWriter::write_read(const SimplexRead& read) {
         bases_started += moves[step];
         const size_t base_index = bases_started == 0 ? 0 : bases_started - 1;
         const char base = seq[common.is_rna_model ? seq.size() - 1 - base_index : base_index];
-        const int base_code = utils::base_to_int(base == 'U' ? 'T' : base);
+        const int base_code = utils::base_to_int(base);  // Maps U to 3, like T.
 
         // Stitching drops the move for an incomplete final stride. Its samples still
         // belong to the last base. Only the first sample of a move sets bit 2.
