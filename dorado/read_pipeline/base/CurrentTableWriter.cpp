@@ -1,0 +1,175 @@
+#include "read_pipeline/base/CurrentTableWriter.h"
+
+#include "read_pipeline/base/messages/SimplexRead.h"
+#include "utils/sequence_utils.h"
+
+#include <spdlog/fmt/fmt.h>
+
+#include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace dorado {
+
+static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
+
+CurrentTableWriter::CurrentTableWriter(const std::string& prefix)
+        : m_samples_path(prefix + ".samples.bin"), m_index_path(prefix + ".reads.bin") {
+    m_samples_file = std::fopen(m_samples_path.c_str(), "wbx");
+    if (!m_samples_file) {
+        throw std::runtime_error("Cannot create new current table: " + m_samples_path);
+    }
+    m_index_file = std::fopen(m_index_path.c_str(), "wbx");
+    if (!m_index_file) {
+        std::fclose(m_samples_file);
+        std::remove(m_samples_path.c_str());
+        throw std::runtime_error("Cannot create new read index: " + m_index_path);
+    }
+}
+
+CurrentTableWriter::~CurrentTableWriter() {
+    if (m_samples_file) {
+        std::fclose(m_samples_file);
+    }
+    if (m_index_file) {
+        std::fclose(m_index_file);
+    }
+    if (!m_finished) {
+        std::remove(m_index_path.c_str());
+        std::remove(m_samples_path.c_str());
+    }
+}
+
+void CurrentTableWriter::write_read(const SimplexRead& read) {
+    const auto& common = read.read_common;
+    const auto& moves = common.moves;
+    const auto& seq = common.seq;
+    const int stride = common.attributes.model_stride;
+    // split_point locates the subread in the parent signal. Trimming advances the start
+    // within that subread. Both offsets count samples, not bytes or model steps.
+    const uint64_t first_sample = common.split_point + common.num_trimmed_samples;
+    const uint64_t sample_count = common.get_raw_data_samples();
+    const uint64_t parent_sample_count = common.original_adc_samples.numel();
+
+    // Keep each signal block and its index entry together. Report the first failure
+    // from finish() on the caller's thread rather than throwing from a worker.
+    std::lock_guard lock(m_mutex);
+    if (!m_write_error.empty()) {
+        return;
+    }
+    if (sample_count > std::numeric_limits<uint32_t>::max()) {
+        m_write_error = "Sample count exceeds the 32-bit index limit for read " + common.read_id;
+        return;
+    }
+    if (stride <= 0 || first_sample > parent_sample_count ||
+        sample_count > parent_sample_count - first_sample || seq.empty() ||
+        moves.size() != sample_count / stride ||
+        common.scaling_method.size() > sizeof(IndexEntry::scaling_method) ||
+        std::count(moves.begin(), moves.end(), 1) != static_cast<ptrdiff_t>(seq.size()) ||
+        seq.find_first_not_of("ACGTU") != std::string::npos) {
+        m_write_error = "Invalid signal, scaling method or move table for read " + common.read_id;
+        return;
+    }
+
+    // UUID text starts with the high word. The little-endian index stores the low word first.
+    auto uuid_hex = common.read_id;
+    std::erase(uuid_hex, '-');
+    IndexEntry entry{};
+    const auto* digits = uuid_hex.data();
+    if (uuid_hex.size() != 32 ||
+        std::from_chars(digits, digits + 16, entry.read_id_high, 16).ptr != digits + 16 ||
+        std::from_chars(digits + 16, digits + 32, entry.read_id_low, 16).ptr != digits + 32) {
+        m_write_error = "Invalid read UUID for current export: " + common.read_id;
+        return;
+    }
+
+    std::vector<uint8_t> packed_codes((3 * sample_count + 7) / 8);
+    size_t bases_started = 0;
+    for (size_t step = 0; step < moves.size(); ++step) {
+        if (moves[step] > 1) {
+            m_write_error = "Multiple bases in one model step for read " + common.read_id;
+            return;
+        }
+        // Leading samples use the first base. RNA moves follow the signal, so walk
+        // the reported RNA sequence backwards without reversing the samples.
+        bases_started += moves[step];
+        const size_t base_index = bases_started == 0 ? 0 : bases_started - 1;
+        const char base = seq[common.is_rna_model ? seq.size() - 1 - base_index : base_index];
+        const int base_code = utils::base_to_int(base == 'U' ? 'T' : base);
+
+        // Stitching drops the move for an incomplete final stride. Its samples still
+        // belong to the last base. Only the first sample of a move sets bit 2.
+        const size_t step_start = step * stride;
+        const size_t step_end = step + 1 == moves.size() ? sample_count : step_start + stride;
+        for (size_t i = step_start; i < step_end; ++i) {
+            const int sample_code = base_code | ((i == step_start && moves[step]) ? 4 : 0);
+            const size_t byte_index = (3 * i) / 8;
+            const size_t bit_offset = (3 * i) % 8;
+            packed_codes[byte_index] |= static_cast<uint8_t>(sample_code << bit_offset);
+            // A code starting at bit 6 or 7 spans two bytes.
+            if (bit_offset > 5) {
+                packed_codes[byte_index + 1] =
+                        static_cast<uint8_t>(sample_code >> (8 - bit_offset));
+            }
+        }
+    }
+
+    const auto* adc = common.original_adc_samples.data_ptr<int16_t>() + first_sample;
+    if (std::fwrite(adc, sizeof(*adc), sample_count, m_samples_file) != sample_count ||
+        std::fwrite(packed_codes.data(), 1, packed_codes.size(), m_samples_file) !=
+                packed_codes.size()) {
+        m_write_error = "Cannot write current samples for read " + common.read_id;
+        return;
+    }
+    entry.byte_offset = m_next_byte_offset;
+    entry.sample_count = static_cast<uint32_t>(sample_count);
+    entry.shift = common.shift;
+    entry.scale = common.scale;
+    entry.calibration_offset = read.offset;
+    entry.calibration_scale = read.scaling;
+    common.scaling_method.copy(entry.scaling_method, sizeof(entry.scaling_method));
+    m_index.push_back(entry);
+    m_next_byte_offset += sample_count * sizeof(*adc) + packed_codes.size();
+}
+
+void CurrentTableWriter::finish() {
+    if (!m_write_error.empty()) {
+        throw std::runtime_error(m_write_error);
+    }
+    if (std::fclose(std::exchange(m_samples_file, nullptr)) != 0) {
+        throw std::runtime_error("Cannot finish writing current samples: " + m_samples_path);
+    }
+
+    const auto uuid = [](const IndexEntry& entry) {
+        return std::tie(entry.read_id_high, entry.read_id_low);
+    };
+    std::ranges::sort(m_index, {}, uuid);
+    const auto duplicate = std::ranges::adjacent_find(m_index, {}, uuid);
+    if (duplicate != m_index.end()) {
+        throw std::runtime_error(
+                fmt::format("Duplicate read UUID in current export: {:016x}{:016x}",
+                            duplicate->read_id_high, duplicate->read_id_low));
+    }
+    // Exclude trailing alignment padding from the fixed-width disk record.
+    constexpr size_t record_size =
+            offsetof(IndexEntry, scaling_method) + sizeof(IndexEntry::scaling_method);
+    static_assert(record_size == 52);
+    for (const auto& entry : m_index) {
+        if (std::fwrite(&entry, record_size, 1, m_index_file) != 1) {
+            throw std::runtime_error("Cannot write read index: " + m_index_path);
+        }
+    }
+    if (std::fclose(std::exchange(m_index_file, nullptr)) != 0) {
+        throw std::runtime_error("Cannot finish writing read index: " + m_index_path);
+    }
+    m_finished = true;
+}
+
+}  // namespace dorado
