@@ -38,12 +38,16 @@ VALIDATOR_COMMIT="156b6e2ebbe0c832f9f568166797205758b83a73"
 
 source $(dirname -- "${BASH_SOURCE[0]}")/test_utils.sh
 
+# Current table checks read POD5 directly, even when specification validation is off.
+${PYTHON:-python3} -m venv venv
+source ./venv/*/activate
+PYTHON=python
+$PYTHON -m pip install --prefer-binary pod5==0.3.39
+
 # Set up the output specification validator so we can check output file formats
 if [[ "${VALIDATE_FASTQ}" -eq "1" || "${VALIDATE_BAM}" -eq "1" ]]; then
     title "Enabling validation of output files against spec from ${SPECIFICATION_URL}"
     $PYTHON --version
-    $PYTHON -m venv venv
-    source ./venv/*/activate
     # Install output-file specification validator.
     rm -rf ont-output-specification-validator
     git clone https://gitlab-ci-token:${CI_JOB_TOKEN}@${VALIDATOR_REPO}
@@ -354,9 +358,71 @@ dorado_aligner_pg_header_test() {
 dorado_aligner_pg_header_test
 
 
+title "Current table export"
+rna_data=$data_dir/poly_a/rna004_pod5
+current_prefix=$output_dir/rejected
+expect_current_failure() {
+    local expected=$1
+    shift
+    if "$dorado_bin" basecaller "$model_rna004" "$@" -b "$batch" --emit-current "$current_prefix" \
+        > /dev/null 2> "$output_dir/rejected.log"; then
+        exit 1
+    fi
+    grep -F -- "$expected" "$output_dir/rejected.log"
+    test ! -e "$current_prefix.samples.bin"
+}
+
+# Reject incompatible options before creating either file.
+for flag in --resume-from --run-for --dump_stats_file; do
+    expect_current_failure "$flag is not supported with --emit-current" "$rna_data" "$flag" 1
+done
+expect_current_failure '--run-batchsize-benchmarks break is not supported with --emit-current' \
+    "$rna_data" --run-batchsize-benchmarks break
+test ! -e "$current_prefix.reads.bin"
+
+# Overlapping input files must not produce an ambiguous UUID index.
+mkdir "$output_dir/duplicates"
+cp "$rna_data"/*.pod5 "$output_dir/duplicates/a.pod5"
+cp "$rna_data"/*.pod5 "$output_dir/duplicates/b.pod5"
+expect_current_failure 'Duplicate read UUID' "$output_dir/duplicates"
+test ! -e "$current_prefix.reads.bin"
+
+# A rejected export must preserve both the summary and an existing index.
+echo previous > "$output_dir/previous.txt"
+cp "$output_dir/previous.txt" "$output_dir/sequencing_summary.txt"
+cp "$output_dir/previous.txt" "$current_prefix.reads.bin"
+expect_current_failure '--emit-summary is not supported with --emit-current' \
+    "$rna_data" --output-dir "$output_dir" --emit-summary
+cmp "$output_dir/previous.txt" "$output_dir/sequencing_summary.txt"
+
+# When only the second file exists, remove the newly created samples file.
+expect_current_failure 'Cannot create new read index' "$rna_data"
+cmp "$output_dir/previous.txt" "$current_prefix.reads.bin"
+
+# Check sample offsets for split reads and the order of RNA base calls.
+check_current_export() {
+    local model=$1 data=$2 prefix=$output_dir/${2##*/}
+    "$dorado_bin" basecaller "$model" "$data" -b "$batch" --emit-sam --emit-moves \
+        --emit-current "$prefix" > "$prefix.sam"
+    $PYTHON "$test_dir/validate_current.py" "$data" "$prefix.sam" "$prefix"
+}
+check_current_export "$model_5k" "$data_dir/single_split_read"
+test "$(grep -c 'pi:Z:' "$output_dir/single_split_read.sam")" -eq 2
+check_current_export "$model_rna004" "$rna_data"
+
+# Export does not require an mv tag in the SAM output.
+current_prefix=$output_dir/no_moves
+"$dorado_bin" basecaller "$model_rna004" "$rna_data" -b "$batch" --emit-sam \
+    --emit-current "$current_prefix" > "$current_prefix.sam"
+if grep -q 'mv:B:' "$current_prefix.sam"; then exit 1; fi
+cmp "$output_dir/rna004_pod5.reads.bin" "$current_prefix.reads.bin"
+cmp "$output_dir/rna004_pod5.samples.bin" "$current_prefix.samples.bin"
+
 title dorado aligner test stage
-# Make a sam file to use as input
-$dorado_bin basecaller ${model_5k} $pod5_data/ -b ${batch} --modified-bases 5mCG_5hmCG --emit-moves --emit-sam > $output_dir/calls.sam
+# Reuse the aligner's input to check current export with modified base calling.
+$dorado_bin basecaller ${model_5k} $pod5_data/ -b ${batch} --modified-bases 5mCG_5hmCG \
+    --emit-moves --emit-sam --emit-current "$output_dir/current" > "$output_dir/calls.sam"
+$PYTHON "$test_dir/validate_current.py" "$pod5_data" "$output_dir/calls.sam" "$output_dir/current"
 
 $dorado_bin aligner $output_dir/ref.fq $output_dir/calls.sam > $output_dir/calls.bam
 dorado_check_bam_not_empty
