@@ -20,8 +20,10 @@ namespace dorado {
 
 static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
 
-CurrentTableWriter::CurrentTableWriter(const std::string& prefix)
-        : m_samples_path(prefix + ".samples.bin"), m_index_path(prefix + ".reads.bin") {
+CurrentTableWriter::CurrentTableWriter(const std::filesystem::path& output_directory)
+        : m_samples_path((output_directory / "current_samples.bin").string()),
+          m_index_path((output_directory / "current_reads.bin").string()) {
+    std::filesystem::create_directories(output_directory);
     m_samples_file = std::fopen(m_samples_path.c_str(), "wbx");
     if (!m_samples_file) {
         throw std::runtime_error("Cannot create new current table: " + m_samples_path);

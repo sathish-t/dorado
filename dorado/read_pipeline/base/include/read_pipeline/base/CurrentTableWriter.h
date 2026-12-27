@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -14,9 +15,10 @@ class SimplexRead;
 // stay in write order. Only the in-memory read index is sorted, by numeric UUID.
 class CurrentTableWriter {
 public:
-    // Create <prefix>.samples.bin and <prefix>.reads.bin. Neither may already exist.
+    // Create current_samples.bin and current_reads.bin in output_directory, creating the
+    // directory if needed. Neither file may already exist.
     // Destruction removes both files unless finish() succeeded.
-    explicit CurrentTableWriter(const std::string& prefix);
+    explicit CurrentTableWriter(const std::filesystem::path& output_directory);
     ~CurrentTableWriter();
 
     // Append one retained read after splitting and trimming. The read must still

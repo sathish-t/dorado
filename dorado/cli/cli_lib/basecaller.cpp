@@ -108,7 +108,6 @@ struct BasecallerOptions {
 
     std::string alignment_reference;
     std::string bed_file;
-    std::string current_table_prefix;
     std::string device;
     std::string dump_stats_file;
     std::string dump_stats_filter;
@@ -176,11 +175,12 @@ void set_dorado_basecaller_args(argparse::ArgumentParser& parser, int& verbosity
                 .scan<'i', int>();
         cli::add_basecaller_output_arguments(parser);
         parser.add_argument("--emit-current")
-                .metavar("PREFIX")
-                .help("Write raw POD5 samples and 3-bit base codes to PREFIX.samples.bin. "
-                      "Write the read index and calibration to PREFIX.reads.bin when basecalling "
-                      "finishes. Both files must be new.")
-                .default_value(std::string{});
+                .help("Write raw POD5 samples and 3-bit base codes to current_samples.bin, and "
+                      "the read index and calibration to current_reads.bin when basecalling "
+                      "finishes. Both files go to the root of the --output-dir folder, or to the "
+                      "current working directory if --output-dir is not set. Neither file may "
+                      "already exist.")
+                .flag();
     }
     {
         parser.add_group("Alignment arguments");
@@ -935,7 +935,8 @@ void run(const BasecallerOptions& options,
          std::optional<std::unordered_set<std::string>> read_list,
          const alignment::Minimap2Options& aligner_options,
          const std::shared_ptr<const dorado::demux::BarcodingInfo>& barcoding_info,
-         const std::shared_ptr<const dorado::demux::AdapterInfo>& adapter_info) {
+         const std::shared_ptr<const dorado::demux::AdapterInfo>& adapter_info,
+         const std::shared_ptr<CurrentTableWriter>& current_table_writer) {
     const BasecallModelConfig& model_config = models.get_simplex_config();
     spdlog::trace(model_config.to_string());
 
@@ -992,9 +993,7 @@ void run(const BasecallerOptions& options,
         throw std::runtime_error("Failed to create pipeline");
     }
 
-    std::shared_ptr<CurrentTableWriter> current_table_writer;
-    if (!options.current_table_prefix.empty()) {
-        current_table_writer = std::make_shared<CurrentTableWriter>(options.current_table_prefix);
+    if (current_table_writer) {
         client_info->contexts().register_context<CurrentTableWriter>(current_table_writer);
     }
 
@@ -1116,15 +1115,11 @@ int basecaller(int argc, char* argv[]) {
         utils::SetVerboseLogging(static_cast<dorado::utils::VerboseLogLevel>(verbosity));
     }
 
-    if (parser.is_used("--emit-current")) {
-        if (parser.get<std::string>("--emit-current").empty()) {
-            spdlog::error("--emit-current requires a non-empty output prefix.");
-            return EXIT_FAILURE;
-        }
-        // Resume and timed shutdown can leave gaps in the export. Reject other file
-        // writers that could overwrite the export or truncate a summary before a collision.
-        for (const auto* flag :
-             {"--resume-from", "--run-for", "--dump_stats_file", "--emit-summary"}) {
+    const bool emit_current = parser.get<bool>("--emit-current");
+    if (emit_current) {
+        // Resumed reads skip the pipeline, so they would be missing from the export.
+        // Timed shutdown can export reads that are dropped before they reach the output.
+        for (const auto* flag : {"--resume-from", "--run-for"}) {
             if (parser.is_used(flag)) {
                 spdlog::error("{} is not supported with --emit-current.", flag);
                 return EXIT_FAILURE;
@@ -1191,6 +1186,21 @@ int basecaller(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
+    // Create the export files before loading models or opening other outputs, so a
+    // name collision fails fast and leaves existing files untouched.
+    std::shared_ptr<CurrentTableWriter> current_table_writer;
+    if (emit_current) {
+        const auto output_dir = cli::get_output_dir(parser);
+        try {
+            current_table_writer = std::make_shared<CurrentTableWriter>(
+                    output_dir ? std::filesystem::path(*output_dir)
+                               : std::filesystem::current_path());
+        } catch (const std::exception& e) {
+            spdlog::error("{}", e.what());
+            return EXIT_FAILURE;
+        }
+    }
+
     Models models = load_basecaller_models(parser, pod5_folder_info, "basecaller");
     const std::string device = cli::parse_device(parser);
     models.set_basecaller_batch_params(cli::get_batch_params(parser), device);
@@ -1218,7 +1228,6 @@ int basecaller(int argc, char* argv[]) {
                 .pod5_folder_info = pod5_folder_info,
                 .alignment_reference = alignment_reference,
                 .bed_file = parser.get<std::string>("--bed-file"),
-                .current_table_prefix = parser.get<std::string>("--emit-current"),
                 .device = device,
                 .dump_stats_file = parser.get<std::string>("--dump_stats_file"),
                 .dump_stats_filter = parser.get<std::string>("--dump_stats_filter"),
@@ -1236,7 +1245,7 @@ int basecaller(int argc, char* argv[]) {
         };
         run(options, args, models, default_parameters.num_runners,
             utils::load_read_list(parser.get<std::string>("--read-ids")), *minimap_options,
-            infos->barcoding_info, infos->adapter_info);
+            infos->barcoding_info, infos->adapter_info, current_table_writer);
     } catch (const std::exception& e) {
         spdlog::error("{}", e.what());
         return EXIT_FAILURE;

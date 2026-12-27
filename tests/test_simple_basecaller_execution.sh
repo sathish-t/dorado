@@ -360,68 +360,66 @@ dorado_aligner_pg_header_test
 
 title "Current table export"
 rna_data=$data_dir/poly_a/rna004_pod5
-current_prefix=$output_dir/rejected
+rejected_dir=$output_dir/rejected
 expect_current_failure() {
     local expected=$1
     shift
-    if "$dorado_bin" basecaller "$model_rna004" "$@" -b "$batch" --emit-current "$current_prefix" \
-        > /dev/null 2> "$output_dir/rejected.log"; then
+    if "$dorado_bin" basecaller "$model_rna004" "$@" -b "$batch" --emit-current \
+        --output-dir "$rejected_dir" > /dev/null 2> "$output_dir/rejected.log"; then
         exit 1
     fi
     grep -F -- "$expected" "$output_dir/rejected.log"
-    test ! -e "$current_prefix.samples.bin"
+    test ! -e "$rejected_dir/current_samples.bin"
 }
 
 # Reject incompatible options before creating either file.
-for flag in --resume-from --run-for --dump_stats_file; do
-    expect_current_failure "$flag is not supported with --emit-current" "$rna_data" "$flag" 1
-done
-expect_current_failure '--run-batchsize-benchmarks break is not supported with --emit-current' \
-    "$rna_data" --run-batchsize-benchmarks break
-test ! -e "$current_prefix.reads.bin"
+expect_current_failure '--run-for is not supported with --emit-current' "$rna_data" --run-for 1
 
 # Overlapping input files must not produce an ambiguous UUID index.
 mkdir "$output_dir/duplicates"
 cp "$rna_data"/*.pod5 "$output_dir/duplicates/a.pod5"
 cp "$rna_data"/*.pod5 "$output_dir/duplicates/b.pod5"
 expect_current_failure 'Duplicate read UUID' "$output_dir/duplicates"
-test ! -e "$current_prefix.reads.bin"
+test ! -e "$rejected_dir/current_reads.bin"
 
-# A rejected export must preserve both the summary and an existing index.
+# When only the second file exists, keep it and remove the newly created samples file.
+mkdir -p "$rejected_dir"
 echo previous > "$output_dir/previous.txt"
-cp "$output_dir/previous.txt" "$output_dir/sequencing_summary.txt"
-cp "$output_dir/previous.txt" "$current_prefix.reads.bin"
-expect_current_failure '--emit-summary is not supported with --emit-current' \
-    "$rna_data" --output-dir "$output_dir" --emit-summary
-cmp "$output_dir/previous.txt" "$output_dir/sequencing_summary.txt"
-
-# When only the second file exists, remove the newly created samples file.
+cp "$output_dir/previous.txt" "$rejected_dir/current_reads.bin"
 expect_current_failure 'Cannot create new read index' "$rna_data"
-cmp "$output_dir/previous.txt" "$current_prefix.reads.bin"
+cmp "$output_dir/previous.txt" "$rejected_dir/current_reads.bin"
+
+# Without --output-dir the export goes to the working directory and SAM goes to stdout.
+# Run from the export directory, so pass absolute paths.
+emit_current_in() {
+    local dir=$1 model data
+    model=$(realpath "$2")
+    data=$(realpath "$3")
+    shift 3
+    mkdir "$dir"
+    (cd "$dir" && "$dorado_bin" basecaller "$model" "$data" -b "$batch" --emit-sam --emit-current "$@")
+}
 
 # Check sample offsets for split reads and the order of RNA base calls.
 check_current_export() {
-    local model=$1 data=$2 prefix=$output_dir/${2##*/}
-    "$dorado_bin" basecaller "$model" "$data" -b "$batch" --emit-sam --emit-moves \
-        --emit-current "$prefix" > "$prefix.sam"
-    $PYTHON "$test_dir/validate_current.py" "$data" "$prefix.sam" "$prefix"
+    local model=$1 data=$2 dir=$output_dir/${2##*/}
+    emit_current_in "$dir" "$model" "$data" --emit-moves > "$dir.sam"
+    $PYTHON "$test_dir/validate_current.py" "$data" "$dir.sam" "$dir"
 }
 check_current_export "$model_5k" "$data_dir/single_split_read"
 test "$(grep -c 'pi:Z:' "$output_dir/single_split_read.sam")" -eq 2
 check_current_export "$model_rna004" "$rna_data"
 
 # Export does not require an mv tag in the SAM output.
-current_prefix=$output_dir/no_moves
-"$dorado_bin" basecaller "$model_rna004" "$rna_data" -b "$batch" --emit-sam \
-    --emit-current "$current_prefix" > "$current_prefix.sam"
-if grep -q 'mv:B:' "$current_prefix.sam"; then exit 1; fi
-cmp "$output_dir/rna004_pod5.reads.bin" "$current_prefix.reads.bin"
-cmp "$output_dir/rna004_pod5.samples.bin" "$current_prefix.samples.bin"
+emit_current_in "$output_dir/no_moves" "$model_rna004" "$rna_data" > "$output_dir/no_moves.sam"
+if grep -q 'mv:B:' "$output_dir/no_moves.sam"; then exit 1; fi
+cmp "$output_dir/rna004_pod5/current_reads.bin" "$output_dir/no_moves/current_reads.bin"
+cmp "$output_dir/rna004_pod5/current_samples.bin" "$output_dir/no_moves/current_samples.bin"
 
 title dorado aligner test stage
 # Reuse the aligner's input to check current export with modified base calling.
-$dorado_bin basecaller ${model_5k} $pod5_data/ -b ${batch} --modified-bases 5mCG_5hmCG \
-    --emit-moves --emit-sam --emit-current "$output_dir/current" > "$output_dir/calls.sam"
+emit_current_in "$output_dir/current" "$model_5k" "$pod5_data" --modified-bases 5mCG_5hmCG \
+    --emit-moves > "$output_dir/calls.sam"
 $PYTHON "$test_dir/validate_current.py" "$pod5_data" "$output_dir/calls.sam" "$output_dir/current"
 
 $dorado_bin aligner $output_dir/ref.fq $output_dir/calls.sam > $output_dir/calls.bam

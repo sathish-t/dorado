@@ -1,6 +1,7 @@
 """Validate both --emit-current files against POD5 samples and unaligned SAM records.
 
-Usage: python validate_current.py POD5_DIR CALLS.sam PREFIX
+Usage: python validate_current.py POD5_DIR CALLS.sam EXPORT_DIR
+EXPORT_DIR holds current_samples.bin and current_reads.bin.
 Generate CALLS.sam with --emit-sam --emit-moves so it includes the model's move table.
 """
 
@@ -13,10 +14,10 @@ from pathlib import Path
 import numpy as np
 import pod5
 
-pod5_dir, sam_path, prefix = sys.argv[1:]
+pod5_dir, sam_path, export_dir = map(Path, sys.argv[1:])
 index_record = struct.Struct("<16sQI4f8s")
 signals = {}
-for path in Path(pod5_dir).glob("*.pod5"):
+for path in pod5_dir.glob("*.pod5"):
     with pod5.Reader(path) as reader:
         for read in reader.reads():
             signals[str(read.read_id)] = read.signal, read.calibration
@@ -36,8 +37,8 @@ with open(sam_path) as sam:
 
 assert calls
 with (
-    open(prefix + ".samples.bin", "rb") as samples,
-    open(prefix + ".reads.bin", "rb") as index,
+    open(export_dir / "current_samples.bin", "rb") as samples,
+    open(export_dir / "current_reads.bin", "rb") as index,
 ):
     blocks = []
     for read_id, (sequence, tags) in sorted(calls.items()):
