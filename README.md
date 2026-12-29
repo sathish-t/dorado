@@ -116,7 +116,7 @@ it created if the export fails.
 
 #### Find a read in `PREFIX.reads.bin`
 
-Both files are headerless and use little-endian numbers. The index contains one 52-byte record
+Both files are headerless and use little-endian numbers. The index contains one 76-byte record
 per retained read, including a separate record for each split read. Byte positions below are
 relative to the start of a record.
 
@@ -130,14 +130,22 @@ relative to the start of a record.
 | 36 | `calibration_offset` | `f32` | POD5 offset in raw counts |
 | 40 | `calibration_scale` | `f32` | POD5 scale in picoamps per count |
 | 44 | `sv` | 8 bytes | Scaling method (`pa`, `quantile` or `med_mad`) in ASCII. Shorter names are padded with zero bytes |
+| 52 | `pod5_sample_offset` | `u64` | Index in the parent POD5 read's signal of this record's first exported sample (`split_point + num_trimmed_samples`, or SAM `sp + ts`) |
+| 60 | `pod5_read_id` | `u128` | Parent POD5 read UUID as an unsigned integer. Equals `read_id` when the read was not split |
 
 `quantile` fills all 8 bytes of `sv`, so the field has no terminating zero byte. Read exactly
 8 bytes and strip trailing zeros instead of treating it as a C string.
 
 To look up a UUID, remove its hyphens and interpret the hexadecimal digits as an integer.
-Binary search the records at offsets `52 * i` in ascending **numeric** order. Comparing the
+Binary search the records at offsets `76 * i` in ascending **numeric** order. Comparing the
 16 stored bytes as strings gives the wrong order. In Python, compare `uuid.UUID(text).int`
 with `int.from_bytes(record[:16], "little")`.
+
+To locate a read's exported samples back in its source POD5 file, read `pod5_read_id` as
+`uuid.UUID(int=int.from_bytes(record[60:76], "little"))`, read `pod5_sample_offset` from
+`record[52:60]`, and slice that POD5 read's signal as
+`signal[pod5_sample_offset : pod5_sample_offset + sample_count]`. This works for split reads
+without needing the BAM `pi` or `sp` tags.
 
 #### Decode a read from `PREFIX.samples.bin`
 

@@ -31,7 +31,7 @@ public:
     void finish();
 
 private:
-    // Field order defines the 52-byte little-endian record documented in the README.
+    // Serialised into the 76-byte little-endian record documented in the README.
     struct IndexEntry {
         uint64_t read_id_low;
         uint64_t read_id_high;
@@ -42,6 +42,9 @@ private:
         float calibration_offset;
         float calibration_scale;
         char scaling_method[8];
+        uint64_t pod5_sample_offset;  // First exported sample in the parent POD5 signal.
+        uint64_t pod5_read_id_low;    // Parent POD5 UUID, or read_id when not split.
+        uint64_t pod5_read_id_high;
     };
 
     // Keep the first error and log it, so the user can stop a run that will fail.

@@ -16,7 +16,7 @@ import pod5
 
 pod5_dir, sam_path, export_prefix = sys.argv[1:]
 pod5_dir, sam_path = Path(pod5_dir), Path(sam_path)
-index_record = struct.Struct("<16sQI4f8s")
+index_record = struct.Struct("<16sQI4f8sQ16s")
 signals = {}
 for path in pod5_dir.glob("*.pod5"):
     with pod5.Reader(path) as reader:
@@ -44,9 +44,18 @@ with (
     blocks = []
     for read_id, (sequence, tags) in sorted(calls.items()):
         record = index.read(index_record.size)
-        uuid_bytes, byte_offset, sample_count, sm, sd, offset, scale, sv = (
-            index_record.unpack(record)
-        )
+        (
+            uuid_bytes,
+            byte_offset,
+            sample_count,
+            sm,
+            sd,
+            offset,
+            scale,
+            sv,
+            pod5_sample_offset,
+            pod5_uuid_bytes,
+        ) = index_record.unpack(record)
         assert int.from_bytes(uuid_bytes, "little") == read_id.int
         assert sample_count == int(tags["ns"]) - int(tags["ts"])
         assert sv.rstrip(b"\0").decode() == tags["sv"]
@@ -55,13 +64,18 @@ with (
 
         # Split reads identify their POD5 parent with pi. sp is the split position
         # in that parent and ts counts samples trimmed from the start of the subread.
-        adc, calibration = signals[tags.get("pi", str(read_id))]
+        expected_parent = tags.get("pi", str(read_id))
+        expected_first_sample = int(tags.get("sp", 0)) + int(tags["ts"])
+        pod5_read_id = str(uuid.UUID(int=int.from_bytes(pod5_uuid_bytes, "little")))
+        assert pod5_read_id == expected_parent
+        assert pod5_sample_offset == expected_first_sample
+
+        adc, calibration = signals[pod5_read_id]
         assert (offset, scale) == (calibration.offset, calibration.scale)
-        first_sample = int(tags.get("sp", 0)) + int(tags["ts"])
         samples.seek(byte_offset)
         np.testing.assert_array_equal(
             np.fromfile(samples, "<i2", sample_count),
-            adc[first_sample : first_sample + sample_count],
+            adc[pod5_sample_offset : pod5_sample_offset + sample_count],
         )
 
         packed_codes = np.fromfile(samples, "u1", (3 * sample_count + 7) // 8)

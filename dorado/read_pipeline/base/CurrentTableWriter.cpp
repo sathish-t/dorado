@@ -6,10 +6,12 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -81,16 +83,36 @@ void CurrentTableWriter::write_read(const SimplexRead& read) {
     }
 
     // UUID text starts with the high word. The little-endian index stores the low word first.
-    auto uuid_hex = common.read_id;
-    std::erase(uuid_hex, '-');
+    const auto parse_uuid = [](const std::string& text, uint64_t& low, uint64_t& high) {
+        std::array<char, 32> hex{};
+        if (text.size() == 32) {
+            std::copy_n(text.data(), 32, hex.data());
+        } else if (text.size() == 36 && text[8] == '-' && text[13] == '-' && text[18] == '-' &&
+                   text[23] == '-') {
+            std::copy_n(text.data(), 8, hex.data());
+            std::copy_n(text.data() + 9, 4, hex.data() + 8);
+            std::copy_n(text.data() + 14, 4, hex.data() + 12);
+            std::copy_n(text.data() + 19, 4, hex.data() + 16);
+            std::copy_n(text.data() + 24, 12, hex.data() + 20);
+        } else {
+            return false;
+        }
+        const auto* digits = hex.data();
+        return std::from_chars(digits, digits + 16, high, 16).ptr == digits + 16 &&
+               std::from_chars(digits + 16, digits + 32, low, 16).ptr == digits + 32;
+    };
     IndexEntry entry{};
-    const auto* digits = uuid_hex.data();
-    if (uuid_hex.size() != 32 ||
-        std::from_chars(digits, digits + 16, entry.read_id_high, 16).ptr != digits + 16 ||
-        std::from_chars(digits + 16, digits + 32, entry.read_id_low, 16).ptr != digits + 32) {
+    if (!parse_uuid(common.read_id, entry.read_id_low, entry.read_id_high)) {
         record_error("Invalid read UUID for current export: " + common.read_id);
         return;
     }
+    const auto& pod5_read_id =
+            common.parent_read_id.empty() ? common.read_id : common.parent_read_id;
+    if (!parse_uuid(pod5_read_id, entry.pod5_read_id_low, entry.pod5_read_id_high)) {
+        record_error("Invalid POD5 read UUID for current export: " + pod5_read_id);
+        return;
+    }
+    entry.pod5_sample_offset = first_sample;
 
     std::vector<uint8_t> packed_codes((3 * sample_count + 7) / 8);
     size_t bases_started = 0;
@@ -175,12 +197,30 @@ void CurrentTableWriter::finish() {
                 fmt::format("Duplicate read UUID in current export: {:016x}{:016x}",
                             duplicate->read_id_high, duplicate->read_id_low));
     }
-    // Exclude trailing alignment padding from the fixed-width disk record.
-    constexpr size_t record_size =
-            offsetof(IndexEntry, scaling_method) + sizeof(IndexEntry::scaling_method);
-    static_assert(record_size == 52);
+    // Serialise fields explicitly so alignment padding never enters the 76-byte disk record.
+    constexpr size_t record_size = 16 + 8 + 4 + 4 * sizeof(float) +
+                                   sizeof(IndexEntry::scaling_method) + 8 + 16;
+    static_assert(record_size == 76);
+    std::array<std::byte, record_size> record{};
+    const auto put = [&record](size_t& offset, const auto& value) {
+        std::memcpy(record.data() + offset, &value, sizeof(value));
+        offset += sizeof(value);
+    };
     for (const auto& entry : m_index) {
-        if (std::fwrite(&entry, record_size, 1, m_index_file) != 1) {
+        size_t offset = 0;
+        put(offset, entry.read_id_low);
+        put(offset, entry.read_id_high);
+        put(offset, entry.byte_offset);
+        put(offset, entry.sample_count);
+        put(offset, entry.shift);
+        put(offset, entry.scale);
+        put(offset, entry.calibration_offset);
+        put(offset, entry.calibration_scale);
+        put(offset, entry.scaling_method);
+        put(offset, entry.pod5_sample_offset);
+        put(offset, entry.pod5_read_id_low);
+        put(offset, entry.pod5_read_id_high);
+        if (std::fwrite(record.data(), record.size(), 1, m_index_file) != 1) {
             throw std::runtime_error("Cannot write read index: " + m_index_path);
         }
     }
