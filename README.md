@@ -95,13 +95,13 @@ Click here for more details on [simplex basecalling](https://software-docs.nanop
 
 ### Export current samples and base starts
 
-Use `--emit-current` to match each retained POD5 sample to a called base. Like `--emit-summary`,
-it writes to the root of the `--output-dir` folder, or to the current working directory if
-`--output-dir` is not set. This example writes `current_samples.bin` and `current_reads.bin` to
-the current directory in addition to `calls.bam`. You do not need `--emit-moves`.
+Use `--emit-current PREFIX` to match each retained POD5 sample to a called base. This
+example writes `run.samples.bin` and `run.reads.bin` in addition to `calls.bam`. A relative
+prefix resolves against the current working directory, independent of `--output-dir`, and
+parent directories are created if needed. You do not need `--emit-moves`.
 
 ```bash
-dorado basecaller hac pod5s/ --emit-current > calls.bam
+dorado basecaller hac pod5s/ --emit-current run > calls.bam
 ```
 
 Neither file may already exist, and Dorado checks this before it loads models. Dorado appends
@@ -114,7 +114,7 @@ it created if the export fails.
 
 `--emit-current` does not support `--resume-from`, `--run-for` or `--run-batchsize-benchmarks break`.
 
-#### Find a read in `current_reads.bin`
+#### Find a read in `PREFIX.reads.bin`
 
 Both files are headerless and use little-endian numbers. The index contains one 52-byte record
 per retained read, including a separate record for each split read. Byte positions below are
@@ -123,7 +123,7 @@ relative to the start of a record.
 | Byte | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | `read_id` | `u128` | Output read UUID as an unsigned integer |
-| 16 | `byte_offset` | `u64` | Start of this read in `current_samples.bin`, in bytes from the start of the file |
+| 16 | `byte_offset` | `u64` | Start of this read in `PREFIX.samples.bin`, in bytes from the start of the file |
 | 24 | `sample_count` | `u32` | Number of retained samples, excluding trimming and model padding |
 | 28 | `sm` | `f32` | Dorado shift in picoamps |
 | 32 | `sd` | `f32` | Dorado scale in picoamps |
@@ -139,7 +139,7 @@ Binary search the records at offsets `52 * i` in ascending **numeric** order. Co
 16 stored bytes as strings gives the wrong order. In Python, compare `uuid.UUID(text).int`
 with `int.from_bytes(record[:16], "little")`.
 
-#### Decode a read from `current_samples.bin`
+#### Decode a read from `PREFIX.samples.bin`
 
 Seek to `byte_offset` and read the following two arrays, where `N` is `sample_count`:
 

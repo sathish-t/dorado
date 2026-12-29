@@ -175,12 +175,11 @@ void set_dorado_basecaller_args(argparse::ArgumentParser& parser, int& verbosity
                 .scan<'i', int>();
         cli::add_basecaller_output_arguments(parser);
         parser.add_argument("--emit-current")
-                .help("Write raw POD5 samples and 3-bit base codes to current_samples.bin, and "
-                      "the read index and calibration to current_reads.bin when basecalling "
-                      "finishes. Both files go to the root of the --output-dir folder, or to the "
-                      "current working directory if --output-dir is not set. Neither file may "
-                      "already exist.")
-                .flag();
+                .help("Write raw POD5 samples and 3-bit base codes to PREFIX.samples.bin, and "
+                      "the read index, calibration and POD5 locations to PREFIX.reads.bin when "
+                      "basecalling finishes. A relative PREFIX resolves against the current "
+                      "working directory. Parent directories are created if needed. Neither file "
+                      "may already exist.");
     }
     {
         parser.add_group("Alignment arguments");
@@ -1115,8 +1114,14 @@ int basecaller(int argc, char* argv[]) {
         utils::SetVerboseLogging(static_cast<dorado::utils::VerboseLogLevel>(verbosity));
     }
 
-    const bool emit_current = parser.get<bool>("--emit-current");
-    if (emit_current) {
+    const auto emit_current_prefix = parser.present<std::string>("--emit-current");
+    if (emit_current_prefix.has_value()) {
+        const std::filesystem::path prefix(*emit_current_prefix);
+        const auto name = prefix.filename();
+        if (prefix.empty() || name.empty() || name == "." || name == "..") {
+            spdlog::error("--emit-current requires a file prefix, not an empty path or directory.");
+            return EXIT_FAILURE;
+        }
         // Resumed reads skip the pipeline, so they would be missing from the export.
         // Timed shutdown can export reads that are dropped before they reach the output.
         for (const auto* flag : {"--resume-from", "--run-for"}) {
@@ -1189,12 +1194,9 @@ int basecaller(int argc, char* argv[]) {
     // Create the export files before loading models or opening other outputs, so a
     // name collision fails fast and leaves existing files untouched.
     std::shared_ptr<CurrentTableWriter> current_table_writer;
-    if (emit_current) {
-        const auto output_dir = cli::get_output_dir(parser);
+    if (emit_current_prefix.has_value()) {
         try {
-            current_table_writer = std::make_shared<CurrentTableWriter>(
-                    output_dir ? std::filesystem::path(*output_dir)
-                               : std::filesystem::current_path());
+            current_table_writer = std::make_shared<CurrentTableWriter>(*emit_current_prefix);
         } catch (const std::exception& e) {
             spdlog::error("{}", e.what());
             return EXIT_FAILURE;

@@ -15,10 +15,10 @@ class SimplexRead;
 // appear in the order reads finish. Only the in-memory read index is sorted, by numeric UUID.
 class CurrentTableWriter {
 public:
-    // Create current_samples.bin and current_reads.bin in output_directory, creating the
-    // directory if needed. Neither file may already exist.
+    // Create PREFIX.samples.bin and PREFIX.reads.bin, creating parent directories if
+    // needed. Neither file may already exist.
     // Destruction removes both files unless finish() succeeded.
-    explicit CurrentTableWriter(const std::filesystem::path& output_directory);
+    explicit CurrentTableWriter(const std::filesystem::path& prefix);
     ~CurrentTableWriter();
 
     // Append one retained read after splitting and trimming. The read must have
