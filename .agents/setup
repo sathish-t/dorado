@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
+# Prefix progress messages with elapsed seconds so setup.log shows slow steps.
+step() { echo "[${SECONDS}s] $*"; }
 
 # Linux builds need the CUDA toolkit even when inference uses --device cpu.
 # Do not install a GPU driver or download sequencing data or models here.
@@ -14,8 +16,8 @@ if ! apt-cache show gcc-11 >/dev/null 2>&1; then
   gcc_version=14
   cxx_flags='-Wno-error=array-bounds -Wno-error=restrict -Wno-error=stringop-overflow'
 fi
-packages=(build-essential "gcc-$gcc_version" "g++-$gcc_version" autoconf automake ca-certificates curl libssl-dev
-          zlib1g-dev ninja-build libxml2-dev pkg-config)
+packages=(build-essential "gcc-$gcc_version" "g++-$gcc_version" autoconf automake ca-certificates curl jq libssl-dev
+          zlib1g-dev ninja-build libxml2-dev pkg-config xz-utils)
 missing=()
 for package in "${packages[@]}"; do
   if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != 'install ok installed' ]]; then
@@ -27,35 +29,92 @@ if ((${#missing[@]})); then
   sudo apt-get install -y --no-install-recommends "${missing[@]}"
 fi
 
-echo 'Preparing CMake 3.31.10 (CUDA C++20 requires newer than Debian 12 CMake).'
+step 'Preparing CMake 3.31.10 (CUDA C++20 requires newer than Debian 12 CMake).'
 tools="$root/dorado-dependencies/build-tools"
 if [[ ! -x "$tools/bin/python" ]]; then
   uv venv "$tools" --python 3.11
 fi
 uv pip install --python "$tools/bin/python" 'cmake==3.31.10'
 
+# Install only the CUDA 12.8 components the build uses, from NVIDIA's per-component
+# archives. The full 5.4 GB runfile installer also unpacks Nsight, samples, and
+# libraries dorado never links, and takes about five minutes.
+#
+# A ":shared" suffix extracts only headers and shared libraries, skipping the large
+# static archives nothing links. libtorch_cuda.so still needs the cusparse, cusolver,
+# and cufft shared libraries at link time.
+#
+# Files are laid out as the runfile lays them out, because nvcc.profile looks under
+# targets/x86_64-linux. The .redist-install file records the manifest and component
+# list, so changing either one, or finding an older runfile install, reinstalls.
 cuda="$root/dorado-dependencies/cuda-12.8"
-if [[ ! -x "$cuda/bin/nvcc" ]]; then
-  echo 'Installing CUDA 12.8 toolkit only; this can take several minutes.'
-  installer=$(mktemp)
-  trap 'rm -f "$installer"' EXIT
-  curl --fail --location --retry 2 \
-    https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_570.86.10_linux.run \
-    --output "$installer"
-  sh "$installer" --silent --toolkit --toolkitpath="$cuda" --override
-  rm -f "$installer"
+cuda_manifest=redistrib_12.8.0.json
+cuda_packages='cuda_nvcc cuda_cudart cuda_cccl cuda_nvrtc cuda_nvml_dev libcublas:shared libcusparse:shared
+  libcusolver:shared libcufft:shared libnvjitlink:shared'
+cuda_marker="$cuda_manifest $cuda_packages"
+if [[ "$(cat "$cuda/.redist-install" 2>/dev/null)" != "$cuda_marker" ]]; then
+  step 'Installing CUDA 12.8 toolkit components.'
+  redist=https://developer.download.nvidia.com/compute/cuda/redist
+  staging="$cuda.partial"
+  rm -rf "$staging"
+  mkdir -p "$staging/toolkit/targets/x86_64-linux"
+  curl --fail --silent --show-error --location --retry 2 --compressed \
+    "$redist/$cuda_manifest" --output "$staging/redistrib.json"
+  # Stop the other downloads if one fails, so they cannot write into a later run's staging.
+  trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+  pids=()
+  for package in $cuda_packages; do
+    name=${package%:shared}
+    (
+      read -r path sha256 < <(jq -r --arg p "$name" \
+        '.[$p]["linux-x86_64"] | "\(.relative_path) \(.sha256)"' "$staging/redistrib.json")
+      archive="$staging/$name.tar.xz"
+      curl --fail --silent --show-error --location --retry 2 "$redist/$path" --output "$archive"
+      echo "$sha256  $archive" | sha256sum --check --quiet
+      members=()
+      if [[ $package == *:shared ]]; then
+        members=(--wildcards --wildcards-match-slash '*/include/*' '*/lib/*.so*')
+      fi
+      mkdir "$staging/$name"
+      tar -xJf "$archive" -C "$staging/$name" --strip-components=1 "${members[@]}"
+    ) &
+    pids+=($!)
+  done
+  for pid in "${pids[@]}"; do wait "$pid"; done
   trap - EXIT
+  for package in $cuda_packages; do
+    dir="$staging/${package%:shared}"
+    for sub in bin nvvm; do
+      if [[ -d "$dir/$sub" ]]; then cp -al "$dir/$sub" "$staging/toolkit/"; fi
+    done
+    for sub in include lib; do
+      if [[ -d "$dir/$sub" ]]; then cp -al "$dir/$sub" "$staging/toolkit/targets/x86_64-linux/"; fi
+    done
+  done
+  ln -s targets/x86_64-linux/include "$staging/toolkit/include"
+  ln -s targets/x86_64-linux/lib "$staging/toolkit/lib64"
+  echo "$cuda_marker" > "$staging/toolkit/.redist-install"
+  # Swap in the new tree last, so an interrupted run leaves no marker and reinstalls.
+  rm -rf "$cuda"
+  mv "$staging/toolkit" "$cuda"
+  rm -rf "$staging"
+fi
+# libtorch_cuda.so finds cusparse, cusolver, and cufft only through its RUNPATH entry
+# /usr/local/cuda/lib64, so the built dorado fails to start without this link.
+# With -T, ln fails if /usr/local/cuda is a real directory instead of linking inside it.
+if [[ "$(readlink /usr/local/cuda)" != "$cuda" ]]; then
+  sudo ln -sfnT "$cuda" /usr/local/cuda
 fi
 # glibc 2.41 (Debian 13) declares sinpi and cospi noexcept, which CUDA 12.8's
 # declarations contradict. Older glibc does not declare them, so this is safe there.
 sed -i -E 's/((sinpi|cospi)f?\((double|float) x\));/\1 noexcept (true);/' \
   "$cuda/targets/x86_64-linux/include/crt/math_functions.h"
 
-echo 'Preparing pinned submodules and CMake dependencies.'
+step 'Preparing pinned submodules and CMake dependencies.'
 git submodule update --init --recursive --jobs 4
 "$tools/bin/cmake" -S . -B build -G Ninja \
   -DCMAKE_C_COMPILER="gcc-$gcc_version" -DCMAKE_CXX_COMPILER="g++-$gcc_version" \
   -DCMAKE_CUDA_HOST_COMPILER="g++-$gcc_version" -DCMAKE_CXX_FLAGS="$cxx_flags" \
   -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT="$cuda" \
   -DDORADO_DISABLE_PACKAGING=ON -DGIT_SUBMODULE=OFF
-echo "Ready to build: $tools/bin/cmake --build build --target dorado --parallel 2"
+step "Ready to build: $tools/bin/cmake --build build --target dorado --parallel 2"
