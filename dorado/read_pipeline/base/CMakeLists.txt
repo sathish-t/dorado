@@ -6,7 +6,6 @@ dorado_add_library(
     SOURCES_PUBLIC
         chunk.h
         ClientInfo.h
-        CurrentTableWriter.h
         DefaultClientInfo.h
         HtsReader.h
         messages.h
@@ -19,7 +18,6 @@ dorado_add_library(
         terminate_options.h
     SOURCES_PRIVATE
         chunk.cpp
-        CurrentTableWriter.cpp
         HtsReader.cpp
         messages.cpp
         MessageSink.cpp

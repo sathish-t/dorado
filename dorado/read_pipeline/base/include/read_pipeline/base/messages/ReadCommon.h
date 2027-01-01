@@ -53,8 +53,6 @@ public:
     static constexpr int POLY_TAIL_NOT_FOUND = -1;
     static constexpr int POLY_TAIL_NOT_ENABLED = -2;
     at::Tensor raw_data;  // Loaded from source file
-    // Unscaled int16 samples for --emit-current. Split reads share the full parent signal.
-    at::Tensor original_adc_samples;
 
     /*
     Note: Update read_utils shallow_copy_read to ensure split reads copy all fields

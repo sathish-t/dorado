@@ -1,7 +1,6 @@
 #!/bin/bash
 
 # Test expected log output from the dorado binary execution.
-# Needs network access: it installs pod5 from PyPI to check --emit-current output.
 
 set -ex
 set -o pipefail
@@ -39,16 +38,12 @@ VALIDATOR_COMMIT="156b6e2ebbe0c832f9f568166797205758b83a73"
 
 source $(dirname -- "${BASH_SOURCE[0]}")/test_utils.sh
 
-# Current table checks read POD5 directly, even when specification validation is off.
-${PYTHON:-python3} -m venv venv
-source ./venv/*/activate
-PYTHON=python
-$PYTHON -m pip install --prefer-binary pod5==0.3.39
-
 # Set up the output specification validator so we can check output file formats
 if [[ "${VALIDATE_FASTQ}" -eq "1" || "${VALIDATE_BAM}" -eq "1" ]]; then
     title "Enabling validation of output files against spec from ${SPECIFICATION_URL}"
     $PYTHON --version
+    $PYTHON -m venv venv
+    source ./venv/*/activate
     # Install output-file specification validator.
     rm -rf ont-output-specification-validator
     git clone https://gitlab-ci-token:${CI_JOB_TOKEN}@${VALIDATOR_REPO}
@@ -359,86 +354,9 @@ dorado_aligner_pg_header_test() {
 dorado_aligner_pg_header_test
 
 
-title "Current table export"
-rna_data=$data_dir/poly_a/rna004_pod5
-rejected_prefix=$output_dir/rejected/run
-expect_current_failure() {
-    local expected=$1 prefix=$2
-    shift 2
-    if "$dorado_bin" basecaller "$model_rna004" "$@" -b "$batch" --emit-current "$prefix" \
-        > /dev/null 2> "$output_dir/rejected.log"; then
-        exit 1
-    fi
-    grep -F -- "$expected" "$output_dir/rejected.log"
-    test ! -e "$prefix.samples.bin"
-}
-
-# Reject empty and directory-only prefixes before creating files.
-for bad_prefix in '' "$output_dir/rejected/" '.' '..' "$output_dir/rejected/." "$output_dir/rejected/.."; do
-    expect_current_failure '--emit-current requires a file prefix' "$bad_prefix" "$rna_data"
-done
-if "$dorado_bin" basecaller "$model_rna004" "$rna_data" -b "$batch" --emit-current \
-    > /dev/null 2> "$output_dir/rejected.log"; then
-    exit 1
-fi
-grep -F -- "Too few arguments for '--emit-current'." "$output_dir/rejected.log"
-
-# Reject incompatible options before creating either file.
-expect_current_failure '--run-for is not supported with --emit-current' "$rejected_prefix" \
-    "$rna_data" --run-for 1
-
-# Overlapping input files must not produce an ambiguous UUID index.
-mkdir "$output_dir/duplicates"
-cp "$rna_data"/*.pod5 "$output_dir/duplicates/a.pod5"
-cp "$rna_data"/*.pod5 "$output_dir/duplicates/b.pod5"
-expect_current_failure 'Duplicate read UUID' "$rejected_prefix" "$output_dir/duplicates"
-test ! -e "$rejected_prefix.reads.bin"
-
-# When only the second file exists, keep it and remove the newly created samples file.
-mkdir -p "$output_dir/rejected"
-echo previous > "$output_dir/previous.txt"
-cp "$output_dir/previous.txt" "$rejected_prefix.reads.bin"
-expect_current_failure 'Cannot create new read index' "$rejected_prefix" "$rna_data"
-cmp "$output_dir/previous.txt" "$rejected_prefix.reads.bin"
-
-# Check that a prefix containing a directory creates its parent directories.
-emit_current_at() {
-    local prefix=$1 model=$2 data=$3
-    shift 3
-    "$dorado_bin" basecaller "$model" "$data" -b "$batch" --emit-sam --emit-current "$prefix" "$@"
-}
-
-# Check sample offsets for split reads and the order of RNA base calls.
-check_current_export() {
-    local model=$1 data=$2 prefix=$output_dir/${2##*/}/run
-    emit_current_at "$prefix" "$model" "$data" --emit-moves > "$prefix.sam"
-    $PYTHON "$test_dir/validate_current.py" "$data" "$prefix.sam" "$prefix"
-}
-check_current_export "$model_5k" "$data_dir/single_split_read"
-test "$(grep -c 'pi:Z:' "$output_dir/single_split_read/run.sam")" -eq 2
-check_current_export "$model_rna004" "$rna_data"
-
-# Export does not require an mv tag in the SAM output.
-emit_current_at "$output_dir/no_moves/run" "$model_rna004" "$rna_data" > "$output_dir/no_moves.sam"
-if grep -q 'mv:B:' "$output_dir/no_moves.sam"; then exit 1; fi
-cmp "$output_dir/rna004_pod5/run.reads.bin" "$output_dir/no_moves/run.reads.bin"
-cmp "$output_dir/rna004_pod5/run.samples.bin" "$output_dir/no_moves/run.samples.bin"
-
-# A bare relative prefix resolves against the working directory even when --output-dir is set.
-mkdir -p "$output_dir/rel_cwd" "$output_dir/other_out"
-(cd "$output_dir/rel_cwd" && "$dorado_bin" basecaller "$(realpath "$model_rna004")" \
-    "$(realpath "$rna_data")" -b "$batch" --emit-current run \
-    --output-dir "$(realpath "$output_dir/other_out")")
-test ! -e "$output_dir/other_out/run.reads.bin"
-test ! -e "$output_dir/other_out/run.samples.bin"
-cmp "$output_dir/rna004_pod5/run.reads.bin" "$output_dir/rel_cwd/run.reads.bin"
-cmp "$output_dir/rna004_pod5/run.samples.bin" "$output_dir/rel_cwd/run.samples.bin"
-
 title dorado aligner test stage
-# Reuse the aligner's input to check current export with modified base calling.
-emit_current_at "$output_dir/current/run" "$model_5k" "$pod5_data" --modified-bases 5mCG_5hmCG \
-    --emit-moves > "$output_dir/calls.sam"
-$PYTHON "$test_dir/validate_current.py" "$pod5_data" "$output_dir/calls.sam" "$output_dir/current/run"
+# Make a sam file to use as input
+$dorado_bin basecaller ${model_5k} $pod5_data/ -b ${batch} --modified-bases 5mCG_5hmCG --emit-moves --emit-sam > $output_dir/calls.sam
 
 $dorado_bin aligner $output_dir/ref.fq $output_dir/calls.sam > $output_dir/calls.bam
 dorado_check_bam_not_empty

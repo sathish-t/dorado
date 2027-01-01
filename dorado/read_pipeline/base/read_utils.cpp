@@ -18,7 +18,6 @@ namespace dorado::utils {
 SimplexReadPtr shallow_copy_read(const SimplexRead& read) {
     auto copy = std::make_unique<SimplexRead>();
     copy->read_common.raw_data = read.read_common.raw_data;
-    copy->read_common.original_adc_samples = read.read_common.original_adc_samples;
     copy->digitisation = read.digitisation;
     copy->range = read.range;
     copy->offset = read.offset;
